@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>How common ML models work</title>
+<meta name="claude:search" content="Interactive explainer of common machine learning models, from linear regression and neural networks to Gaussian process regression. Click to add data, move sliders and watch each fit change. Includes a visual walkthrough of Latin hypercube sampling for a neural network surrogate model.">
+<style>
+:root{--bg:#f7f8f6;--card:#fff;--ink:#1c2321;--mut:#5d6965;--line:#d9dfdc;--a:#1f6fb2;--b:#c2571a;--c:#2e8b57;--d:#8a4fbf;--e:#b0305c;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#121614;--card:#1a201e;--ink:#e8edeb;--mut:#9aa7a2;--line:#2e3835;--a:#63aef0;--b:#f29155;--c:#62c48c;--d:#bd8ce8;--e:#ee6f98;color-scheme:dark}}
+:root[data-theme=dark]{--bg:#121614;--card:#1a201e;--ink:#e8edeb;--mut:#9aa7a2;--line:#2e3835;--a:#63aef0;--b:#f29155;--c:#62c48c;--d:#bd8ce8;--e:#ee6f98;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+main{max-width:1060px;margin:0 auto;padding:20px 16px 60px}
+h1{font-size:1.5rem;margin:0 0 2px}h2{font-size:1.2rem;margin:0 0 4px}h3{font-size:.95rem;margin:14px 0 4px}
+p{margin:6px 0}.mut{color:var(--mut)}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:14px 0}
+nav span{width:100%;font-size:.75rem;color:var(--mut);margin-top:4px}
+button,select{font:inherit;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:5px 11px;cursor:pointer}
+button[aria-pressed=true]{background:var(--a);border-color:var(--a);color:var(--bg)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
+.grid{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:16px}
+@media(max-width:760px){.grid{grid-template-columns:minmax(0,1fr)}}
+canvas{width:100%;display:block;border:1px solid var(--line);border-radius:8px;touch-action:manipulation}
+.ctl{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;margin:10px 0}
+label{display:flex;gap:6px;align-items:center}
+output{min-width:3.5em;font-variant-numeric:tabular-nums}
+.stat{font-variant-numeric:tabular-nums;font-weight:600}
+table{border-collapse:collapse;width:100%;font-size:.9rem}td,th{border-bottom:1px solid var(--line);padding:5px 8px;text-align:left;vertical-align:top}
+.scroll{overflow-x:auto}
+.flow{display:flex;flex-wrap:wrap;gap:6px;align-items:stretch;margin:10px 0}
+.flow div{flex:1 1 140px;border:1px solid var(--line);border-radius:8px;padding:8px;font-size:.85rem}
+.flow div b{display:block;color:var(--a)}
+</style>
+</head>
+<body>
+<main>
+<h1>How common machine learning models work</h1>
+<p class="mut">Pick a model. Move the sliders, click the plots, and watch what changes.</p>
+<nav id="nav"></nav>
+<section class="card" id="view"></section>
+<script>
+const $=s=>document.querySelector(s);
+const css=n=>getComputedStyle(document.documentElement).getPropertyValue('--'+n).trim();
+function rng(s){return()=>{s|=0;s=s+0x6D2B79F5|0;let t=Math.imul(s^s>>>15,1|s);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const gauss=r=>Math.sqrt(-2*Math.log(r()+1e-12))*Math.cos(2*Math.PI*r());
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+let timer=null;const stop=()=>{clearInterval(timer);timer=null};
+let redraw=()=>{};
+/* plot on a canvas: data x in [x0,x1], y in [y0,y1] */
+function Plot(cv,o={}){const {x0=0,x1=1,y0=0,y1=1,h=.75}=o;const W=600,H=Math.round(W*h),d=2;cv.width=W*d;cv.height=H*d;const g=cv.getContext('2d');g.scale(d,d);
+ const X=x=>(x-x0)/(x1-x0)*W,Y=y=>H-(y-y0)/(y1-y0)*H;
+ return{g,W,H,X,Y,
+  clear(){g.clearRect(0,0,W,H)},
+  line(pts,col,w=2,dash=[]){g.beginPath();pts.forEach((p,i)=>i?g.lineTo(X(p[0]),Y(p[1])):g.moveTo(X(p[0]),Y(p[1])));g.strokeStyle=col;g.lineWidth=w;g.setLineDash(dash);g.stroke();g.setLineDash([])},
+  dot(x,y,col,r=5,ring){g.beginPath();g.arc(X(x),Y(y),r,0,7);if(ring){g.strokeStyle=col;g.lineWidth=2;g.stroke()}else{g.fillStyle=col;g.fill();g.strokeStyle=css('card');g.lineWidth=1.5;g.stroke()}},
+  text(t,px,py,col){g.fillStyle=col||css('mut');g.font='13px system-ui';g.fillText(t,px,py)},
+  heat(f,n=60){const a=css('a'),b=css('b'),nx=n,ny=Math.round(n*h);for(let i=0;i<nx;i++)for(let j=0;j<ny;j++){const x=x0+(i+.5)/nx*(x1-x0),y=y0+(j+.5)/ny*(y1-y0),p=f(x,y);g.globalAlpha=.05+.45*Math.abs(p-.5)*2;g.fillStyle=p>.5?b:a;g.fillRect(i*W/nx,H-(j+1)*H/ny,W/nx+.6,H/ny+.6)}g.globalAlpha=1},
+  at(ev){const r=cv.getBoundingClientRect();return[x0+(ev.clientX-r.left)/r.width*(x1-x0),y1-(ev.clientY-r.top)/r.height*(y1-y0)]}}}
+function blobs(shape,n=80,seed=3){const r=rng(seed),P=[];for(let i=0;i<n;i++){let x,y,c=i%2;if(shape==='blobs'){x=(c?.65:.35)+.12*gauss(r);y=(c?.62:.4)+.12*gauss(r)}else if(shape==='circle'){const t=r()*7,rad=c?.34+.05*gauss(r):.13*Math.sqrt(r());x=.5+rad*Math.cos(t);y=.5+rad*Math.sin(t)}else{x=r();y=r();c=(x>.5)!==(y>.5)?1:0;x+=.03*gauss(r);y+=.03*gauss(r)}P.push([clamp(x,.02,.98),clamp(y,.02,.98),c])}return P}
+const pts=(p,P)=>P.forEach(q=>p.dot(q[0],q[1],css(q[2]?'b':'a')));
+const slider=(id,lab,min,max,step,val)=>`<label>${lab}<input type="range" id="${id}" min="${min}" max="${max}" step="${step}" value="${val}"><output id="${id}o">${val}</output></label>`;
+const select=(id,lab,opts)=>`<label>${lab}<select id="${id}">${opts.map(o=>`<option value="${o[0]}">${o[1]}</option>`).join('')}</select></label>`;
+const btn=(id,t)=>`<button type="button" id="${id}">${t}</button>`;
+const V=id=>+$('#'+id).value;
+function bind(fn){document.querySelectorAll('#view input,#view select').forEach(e=>e.oninput=()=>{const o=$('#'+e.id+'o');if(o)o.textContent=e.value;fn(e.id)})}
+function layout(title,lead,ctl,side){$('#view').innerHTML=`<h2>${title}</h2><p>${lead}</p><div class="grid"><div><div class="ctl">${ctl}</div><canvas id="cv" role="img" aria-label="${title} plot"></canvas><p class="mut" id="hint"></p></div><div>${side}<p id="stat" class="stat"></p></div></div>`}
+const notes=(how,good,bad,ref)=>`<h3>How it learns</h3><p>${how}</p><h3>Use it when</h3><p>${good}</p><h3>Watch out for</h3><p>${bad}</p><p class="mut">Reference: ${ref}</p>`;
+const ESL='Hastie, Tibshirani & Friedman, <i>The Elements of Statistical Learning</i>, 2nd ed. (2009)';
+
+function solve(A,b){const n=b.length;A=A.map((r,i)=>[...r,b[i]]);for(let c=0;c<n;c++){let m=c;for(let r=c+1;r<n;r++)if(Math.abs(A[r][c])>Math.abs(A[m][c]))m=r;[A[c],A[m]]=[A[m],A[c]];for(let r=c+1;r<n;r++){const f=A[r][c]/A[c][c];for(let k=c;k<=n;k++)A[r][k]-=f*A[c][k]}}const x=Array(n);for(let i=n-1;i>=0;i--){let s=A[i][n];for(let k=i+1;k<n;k++)s-=A[i][k]*x[k];x[i]=s/A[i][i]}return x}
+
+const M={};
+M.linear=()=>{const r=rng(5);let P=[...Array(14)].map((_,i)=>{const x=(i+.5)/14;return[x,.2+.55*x+.07*gauss(r)]}),gd=null;
+ layout('Linear regression','Predicts a number as a weighted sum of inputs. Training picks the weights that minimise the squared vertical misses (residuals).',
+ slider('deg','Polynomial degree',1,9,1,1)+slider('lam','Ridge penalty',0,1,.01,0)+btn('gd','Animate gradient descent')+btn('rs','Reset'),
+ notes('Least squares has an exact solution. Gradient descent reaches it by repeatedly stepping downhill on the error, which is how larger models are trained. Ridge adds a penalty on large weights.','Relationships are roughly linear (after transforming inputs) and you need to explain each coefficient.','Extrapolation, correlated inputs, and outliers. Raise the degree to 9 to see overfitting, then add ridge.',ESL+', ch. 3'));
+ const p=Plot($('#cv'));
+ const phi=(x,d)=>[...Array(d+1)].map((_,k)=>Math.pow(2*x-1,k));
+ const fit=()=>{const d=V('deg'),F=P.map(q=>phi(q[0],d)),lam=V('lam')**2;const A=[...Array(d+1)].map((_,i)=>[...Array(d+1)].map((_,j)=>F.reduce((s,f)=>s+f[i]*f[j],0)+(i===j?(i?lam:0)+1e-9:0)));return solve(A,[...Array(d+1)].map((_,i)=>F.reduce((s,f,n)=>s+f[i]*P[n][1],0)))};
+ redraw=()=>{p.clear();const w=gd||fit(),f=x=>phi(x,w.length-1).reduce((s,v,i)=>s+v*w[i],0);P.forEach(q=>{p.line([[q[0],q[1]],[q[0],f(q[0])]],css('b'),1.5,[4,3])});p.line([...Array(201)].map((_,i)=>[i/200,f(i/200)]),css('a'),3);P.forEach(q=>p.dot(q[0],q[1],css('ink')));$('#stat').textContent='Training mean squared error: '+(P.reduce((s,q)=>s+(q[1]-f(q[0]))**2,0)/P.length).toFixed(5)};
+ $('#hint').textContent='Click the plot to add a point (try an outlier). Dashed lines are residuals.';
+ $('#cv').onclick=e=>{stop();gd=null;P.push(p.at(e));redraw()};
+ $('#gd').onclick=()=>{stop();$('#deg').value=1;$('#dego').textContent=1;gd=[.9,-.3];let n=0;timer=setInterval(()=>{let g0=0,g1=0;P.forEach(q=>{const t=2*q[0]-1,e=gd[0]+gd[1]*t-q[1];g0+=e;g1+=e*t});gd[0]-=.12*g0/P.length;gd[1]-=.3*g1/P.length;redraw();if(++n>100)stop()},50)};
+ $('#rs').onclick=()=>M.linear();bind(()=>{stop();gd=null;redraw()});redraw()};
+
+M.logistic=()=>{let P=blobs('blobs'),w=[0,0,0];
+ layout('Logistic regression','A linear score squashed into a probability between 0 and 1. It is a classifier despite the name.',
+ select('shape','Data',[['blobs','Two clusters'],['circle','Ring'],['xor','Checkerboard']])+btn('tr','Train')+btn('rs','Reset weights'),
+ notes('p = 1 / (1 + e<sup>-z</sup>), with z = w₀ + w₁x₁ + w₂x₂. Gradient descent minimises cross-entropy, which punishes confident wrong answers hardest.','You want probabilities of an event (failure / no failure) and interpretable coefficients.','The boundary is a straight line. Switch to Ring or Checkerboard to see it fail unless you engineer new features.',ESL+', §4.4'));
+ const p=Plot($('#cv'));const pr=(x,y)=>1/(1+Math.exp(-(w[0]+w[1]*(x-.5)+w[2]*(y-.5))));
+ redraw=()=>{p.clear();p.heat(pr);pts(p,P);$('#stat').textContent='Training accuracy: '+Math.round(100*P.filter(q=>(pr(q[0],q[1])>.5)==q[2]).length/P.length)+'%'};
+ $('#tr').onclick=()=>{stop();let n=0;timer=setInterval(()=>{for(let k=0;k<8;k++){const g=[0,0,0];P.forEach(q=>{const e=pr(q[0],q[1])-q[2];g[0]+=e;g[1]+=e*(q[0]-.5);g[2]+=e*(q[1]-.5)});w=w.map((v,i)=>v-4*g[i]/P.length)}redraw();if(++n>60)stop()},50)};
+ $('#rs').onclick=()=>{stop();w=[0,0,0];redraw()};bind(()=>{stop();P=blobs($('#shape').value);w=[0,0,0];redraw()});redraw()};
+
+M.knn=()=>{let P=blobs('circle'),Q=[.62,.62];
+ layout('K-nearest neighbours','No training step: to classify a new point, find the k closest known points and let them vote.',
+ slider('k','k',1,31,2,5)+select('shape','Data',[['circle','Ring'],['blobs','Two clusters'],['xor','Checkerboard']]),
+ notes('It memorises the data. All the work happens at prediction time. For regression, average the neighbours instead of voting.','Small datasets with few inputs, and as a quick baseline.','Scale your inputs first or the largest-numbered one dominates distance. It degrades with many inputs. Small k is jagged; large k over-smooths.',ESL+', §2.3 and ch. 13'));
+ const p=Plot($('#cv'));const near=(x,y,k)=>P.map(q=>[(q[0]-x)**2+((q[1]-y)*.75)**2,q]).sort((a,b)=>a[0]-b[0]).slice(0,k);
+ const pr=(x,y)=>{const k=V('k');return near(x,y,k).reduce((s,n)=>s+n[1][2],0)/k};
+ let bg=null;const paint=()=>{p.clear();p.heat(pr,56);pts(p,P);bg=p.g.getImageData(0,0,p.W*2,p.H*2)};
+ const top=()=>{p.g.putImageData(bg,0,0);const N=near(Q[0],Q[1],V('k'));N.forEach(n=>p.line([Q,n[1]],css('ink'),1));p.dot(Q[0],Q[1],css('ink'),8);const v=N.reduce((s,n)=>s+n[1][2],0);$('#stat').textContent=`Vote at the black query point: ${v} orange, ${N.length-v} blue`};
+ redraw=()=>{paint();top()};$('#hint').textContent='Move over or tap the plot to move the query point.';
+ $('#cv').onpointermove=$('#cv').onpointerdown=e=>{Q=p.at(e);top()};
+ bind(()=>{P=blobs($('#shape').value);redraw()});redraw()};
+
+function tree(P,depth,feat){const n=P.length,m=P.reduce((s,q)=>s+q[2],0)/n;const leaf={p:m};if(!depth||n<3||m===0||m===1)return leaf;let best=null;for(const f of feat?feat():[0,1]){const S=[...P].sort((a,b)=>a[f]-b[f]);let l=0;const tot=m*n;for(let i=1;i<n;i++){l+=S[i-1][2];if(S[i][f]===S[i-1][f])continue;const pl=l/i,pr=(tot-l)/(n-i),g=i*pl*(1-pl)+(n-i)*pr*(1-pr);if(!best||g<best.g)best={g,f,t:(S[i][f]+S[i-1][f])/2}}}if(!best)return leaf;return{f:best.f,t:best.t,l:tree(P.filter(q=>q[best.f]<=best.t),depth-1,feat),r:tree(P.filter(q=>q[best.f]>best.t),depth-1,feat)}}
+const tp=(t,q)=>t.l?tp(q[t.f]<=t.t?t.l:t.r,q):t.p;
+const acc=(f,P)=>Math.round(100*P.filter(q=>(f(q[0],q[1])>.5)==q[2]).length/P.length);
+function noisy(shape,seed){const r=rng(seed+9);return blobs(shape,120,seed).map(q=>r()<.08?[q[0],q[1],1-q[2]]:q)}
+M.tree=()=>{let P=noisy('circle',3);const T=noisy('circle',77);
+ layout('Decision tree','A chain of yes/no questions on one input at a time, ending in a prediction.',
+ slider('dp','Maximum depth',1,10,1,3)+select('shape','Data',[['circle','Ring'],['xor','Checkerboard'],['blobs','Two clusters']]),
+ notes('At each node it tries every split and keeps the one that leaves the two sides purest (Gini impurity here), then repeats on each side.','You want rules a person can read, with mixed input types and no scaling.','Deep trees memorise noise: watch test accuracy as depth grows. Small data changes can produce a very different tree.',ESL+', §9.2'));
+ const p=Plot($('#cv'));
+ redraw=()=>{const t=tree(P,V('dp')),f=(x,y)=>tp(t,[x,y]);p.clear();p.heat(f,100);pts(p,P);const Te=$('#shape').value==='circle'?T:noisy($('#shape').value,77);$('#stat').textContent=`Accuracy: training ${acc(f,P)}%, unseen test ${acc(f,Te)}%`};
+ bind(()=>{P=noisy($('#shape').value,3);redraw()});redraw()};
+
+M.forest=()=>{const P=noisy('circle',3),T=noisy('circle',77);let seed=1;
+ layout('Random forest','Many deep-ish trees, each trained on a random resample of the data, then averaged.',
+ slider('nt','Number of trees',1,100,1,1)+slider('dp','Tree depth',1,8,1,6)+btn('rs','Resample'),
+ notes('Each tree sees a bootstrap sample and a random choice of inputs at each split. Their errors differ, so averaging cancels much of the noise (bagging).','A strong default for tabular data with little tuning.','Cannot extrapolate beyond the training range. Harder to explain than one tree. With only two inputs here, the random input choice has limited effect.','Breiman, "Random Forests", <i>Machine Learning</i> 45 (2001)'));
+ const p=Plot($('#cv'));
+ redraw=()=>{const r=rng(seed),F=[...Array(V('nt'))].map(()=>tree(P.map(()=>P[Math.floor(r()*P.length)]),V('dp'),()=>[r()<.5?0:1]));const f=(x,y)=>F.reduce((s,t)=>s+tp(t,[x,y]),0)/F.length;p.clear();p.heat(f,80);pts(p,P);$('#stat').textContent=`Accuracy: training ${acc(f,P)}%, unseen test ${acc(f,T)}%`};
+ $('#hint').textContent='Start at 1 tree, then drag to 100 and watch the boundary settle.';
+ $('#rs').onclick=()=>{seed++;redraw()};bind(redraw);redraw()};
+
+const wave=x=>.5+.28*Math.sin(7*x)+.15*x-.07;
+M.boost=()=>{const r=rng(8),P=[...Array(45)].map((_,i)=>{const x=(i+.5)/45;return[x,wave(x)+.05*gauss(r)]});
+ layout('Gradient boosting','Builds small trees one after another. Each new tree corrects what the ones before it still get wrong.',
+ slider('m','Number of trees',0,200,1,1)+slider('lr','Learning rate',.05,1,.05,.3),
+ notes('Start with the average. Fit a one-split tree to the residuals, add a fraction of it (the learning rate), repeat. XGBoost and LightGBM are popular versions.','Often the most accurate option for tabular data.','Too many trees or too high a learning rate fits noise. Choose both by cross-validation. No extrapolation.','Friedman, "Greedy function approximation: a gradient boosting machine", <i>Annals of Statistics</i> (2001)'));
+ const p=Plot($('#cv'));
+ redraw=()=>{const lr=V('lr'),base=P.reduce((s,q)=>s+q[1],0)/P.length,S=[];let res=P.map(q=>q[1]-base);for(let m=0;m<V('m');m++){let b=null;for(let i=1;i<P.length;i++){const t=(P[i-1][0]+P[i][0])/2,L=res.slice(0,i),R=res.slice(i),a=L.reduce((s,v)=>s+v,0)/L.length,c=R.reduce((s,v)=>s+v,0)/R.length,e=L.reduce((s,v)=>s+(v-a)**2,0)+R.reduce((s,v)=>s+(v-c)**2,0);if(!b||e<b.e)b={e,t,a,c}}S.push(b);res=res.map((v,i)=>v-lr*(P[i][0]<=b.t?b.a:b.c))}const f=x=>S.reduce((s,k)=>s+lr*(x<=k.t?k.a:k.c),base);p.clear();P.forEach((q,i)=>p.line([[q[0],q[1]],[q[0],q[1]-res[i]]],css('b'),1,[3,3]));p.line([...Array(401)].map((_,i)=>[i/400,f(i/400)]),css('a'),2.5);P.forEach(q=>p.dot(q[0],q[1],css('ink'),4));$('#stat').textContent='Training mean squared error: '+(res.reduce((s,v)=>s+v*v,0)/res.length).toFixed(5)};
+ bind(redraw);redraw()};
+
+M.svm=()=>{let P=blobs('circle',80);
+ layout('Support vector machine','Finds the boundary with the widest possible gap between classes. Only the points on or inside the gap define it.',
+ select('kern','Kernel',[['rbf','RBF (curved)'],['lin','Linear']])+slider('C','Penalty C (log₁₀)',-1,3,.5,1)+slider('gm','RBF γ',1,100,1,10)+select('shape','Data',[['circle','Ring'],['blobs','Two clusters'],['xor','Checkerboard']]),
+ notes('Solves an optimisation that trades margin width against violations (C). A kernel measures similarity so the boundary can curve without building new inputs by hand.','Small to medium datasets with a fairly clear class separation.','Scale inputs, and tune C and γ together. No native probabilities, and training slows badly on large datasets.','Cortes & Vapnik, "Support-vector networks", <i>Machine Learning</i> 20 (1995)'));
+ const p=Plot($('#cv'));
+ redraw=()=>{const C=10**V('C'),gm=V('gm'),lin=$('#kern').value==='lin',K=(a,b)=>lin?(a[0]-.5)*(b[0]-.5)+(a[1]-.5)*(b[1]-.5):Math.exp(-gm*((a[0]-b[0])**2+(a[1]-b[1])**2));
+  const n=P.length,y=P.map(q=>q[2]?1:-1),G=P.map(a=>P.map(b=>K(a,b))),al=Array(n).fill(0),E=y.map(v=>-v);let b=0,up=0,lo=0;
+  /* SMO, maximal violating pair */
+  for(let it=0;it<6000;it++){let i=-1,j=-1;up=Infinity;lo=-Infinity;for(let k=0;k<n;k++){const u=(y[k]>0&&al[k]<C-1e-9)||(y[k]<0&&al[k]>1e-9),d=(y[k]<0&&al[k]<C-1e-9)||(y[k]>0&&al[k]>1e-9);if(u&&E[k]<up){up=E[k];i=k}if(d&&E[k]>lo){lo=E[k];j=k}}if(lo-up<1e-3)break;const eta=Math.max(G[i][i]+G[j][j]-2*G[i][j],1e-9);let s=(lo-up)/eta;s=Math.min(s,y[i]>0?C-al[i]:al[i],y[j]>0?al[j]:C-al[j]);al[i]+=y[i]*s;al[j]-=y[j]*s;for(let k=0;k<n;k++)E[k]+=s*(G[k][i]-G[k][j])}
+  b=-(up+lo)/2;const f=(x,yy)=>P.reduce((s,q,i)=>al[i]>1e-6?s+al[i]*y[i]*K(q,[x,yy]):s,b);
+  p.clear();const nx=80,ny=60,Z=[...Array(nx+1)].map((_,i)=>[...Array(ny+1)].map((_,j)=>f(i/nx,j/ny)));p.heat((x,yy)=>1/(1+Math.exp(-2*f(x,yy))),60);
+  for(const lv of[-1,0,1]){p.g.strokeStyle=css('ink');p.g.lineWidth=lv?1:2.5;p.g.setLineDash(lv?[5,4]:[]);p.g.beginPath();for(let i=0;i<nx;i++)for(let j=0;j<ny;j++){const c=[[i,j],[i+1,j],[i+1,j+1],[i,j+1]],h=[];for(let e=0;e<4;e++){const A=c[e],B=c[(e+1)%4],u=Z[A[0]][A[1]]-lv,v=Z[B[0]][B[1]]-lv;if(u*v<0){const t=u/(u-v);h.push([(A[0]+t*(B[0]-A[0]))/nx,(A[1]+t*(B[1]-A[1]))/ny])}}for(let e=0;e+1<h.length;e+=2){p.g.moveTo(p.X(h[e][0]),p.Y(h[e][1]));p.g.lineTo(p.X(h[e+1][0]),p.Y(h[e+1][1]))}}p.g.stroke()}p.g.setLineDash([]);
+  pts(p,P);let sv=0;P.forEach((q,i)=>{if(al[i]>1e-6){sv++;p.dot(q[0],q[1],css('ink'),9,true)}});$('#stat').textContent=`${sv} of ${n} points are support vectors (circled). Training accuracy ${acc((x,yy)=>f(x,yy)>0?1:0,P)}%`};
+ $('#hint').textContent='Solid line: decision boundary. Dashed lines: the margin.';
+ bind(()=>{P=blobs($('#shape').value,80);redraw()});redraw()};
+
+function Net(sizes,act,seed){const r=rng(seed),W=[],B=[];for(let l=1;l<sizes.length;l++){W.push([...Array(sizes[l])].map(()=>[...Array(sizes[l-1])].map(()=>gauss(r)*Math.sqrt(2/sizes[l-1]))));B.push(Array(sizes[l]).fill(0))}
+ const f=act==='tanh'?Math.tanh:v=>Math.max(0,v),df=act==='tanh'?a=>1-a*a:a=>a>0?1:0;
+ const z=a=>a.map(l=>l.map(()=>0));const mw=W.map(z),vw=W.map(z),mb=z(B),vb=z(B);let t=0;
+ const fwd=x=>{const A=[x];W.forEach((w,l)=>A.push(w.map((row,i)=>{const s=row.reduce((s,v,j)=>s+v*A[l][j],B[l][i]);return l<W.length-1?f(s):s})));return A};
+ return{W,fwd,step(X,Y,sig,lr=.02){const gw=W.map(z),gb=z(B);let loss=0;X.forEach((x,n)=>{const A=fwd(x),o=A[A.length-1][0],y=sig?1/(1+Math.exp(-o)):o;loss+=sig?-Math.log((Y[n]?y:1-y)+1e-9):(y-Y[n])**2;let d=[sig?y-Y[n]:2*(y-Y[n])];for(let l=W.length-1;l>=0;l--){const nd=A[l].map((a,j)=>l?d.reduce((s,v,i)=>s+v*W[l][i][j],0)*df(a):0);d.forEach((v,i)=>{gb[l][i]+=v/X.length;A[l].forEach((a,j)=>gw[l][i][j]+=v*a/X.length)});d=nd}});
+  t++;const c1=1-.9**t,c2=1-.999**t;const up=(P,G,m,v,i)=>{m[i]=.9*m[i]+.1*G[i];v[i]=.999*v[i]+.001*G[i]**2;P[i]-=lr*(m[i]/c1)/(Math.sqrt(v[i]/c2)+1e-8)};W.forEach((w,l)=>{w.forEach((row,i)=>row.forEach((_,j)=>up(row,gw[l][i],mw[l][i],vw[l][i],j)));B[l].forEach((_,i)=>up(B[l],gb[l],mb[l],vb[l],i))});return loss/X.length}}}
+M.nn=()=>{let P,net,ep=0,loss=0,Q=[.7,.7];
+ layout('Neural network','Layers of simple units. Each takes a weighted sum of the previous layer and bends it with a nonlinear function.',
+ slider('nh','Neurons per layer',1,8,1,5)+slider('nl','Hidden layers',1,3,1,2)+select('act','Activation',[['tanh','tanh'],['relu','ReLU']])+select('shape','Data',[['circle','Ring'],['xor','Checkerboard'],['blobs','Two clusters']])+btn('tr','Train / pause')+btn('rs','Reset'),
+ notes('A forward pass makes a prediction. Backpropagation works out how much each weight contributed to the error. An optimiser (Adam here) nudges every weight. Repeat.','Lots of data, complex nonlinear relationships, or a fast surrogate for a slow simulator.','Needs tuning and validation on unseen data. Poor extrapolation and no uncertainty estimate by default. Try 1 neuron, then add more.','Goodfellow, Bengio & Courville, <i>Deep Learning</i> (2016), ch. 6'));
+ $('#view').insertAdjacentHTML('beforeend','<h3>The network</h3><canvas id="net" role="img" aria-label="Network diagram"></canvas><p class="mut">Line thickness is weight size; blue is positive, orange negative. Numbers are the unit values for the point you last clicked.</p>');
+ const p=Plot($('#cv')),q=Plot($('#net'),{h:.45});
+ const pr=(x,y)=>1/(1+Math.exp(-net.fwd([2*x-1,2*y-1]).at(-1)[0]));
+ redraw=()=>{p.clear();p.heat(pr,56);pts(p,P);p.dot(Q[0],Q[1],css('ink'),7,true);$('#stat').textContent=`Training steps ${ep}, loss ${ep?loss.toFixed(3):'n/a'}, accuracy ${acc(pr,P)}%`;
+  q.clear();const A=net.fwd([2*Q[0]-1,2*Q[1]-1]),pos=(l,i)=>[(l+.5)/A.length,1-(i+1)/(A[l].length+1)];
+  net.W.forEach((w,l)=>w.forEach((row,i)=>row.forEach((v,j)=>q.line([pos(l,j),pos(l+1,i)],css(v>0?'a':'b'),Math.min(6,Math.abs(v)*1.4+.3)))));
+  A.forEach((L,l)=>L.forEach((v,i)=>{const[x,y]=pos(l,i);q.dot(x,y,css('card'),15);q.dot(x,y,css('mut'),15,true);q.g.textAlign='center';q.text((l===A.length-1?pr(...Q):v).toFixed(2),q.X(x),q.Y(y)+4,css('ink'));q.g.textAlign='left'}));q.text('inputs',10,16);q.text('output (probability of orange)',q.W-190,16)};
+ const init=()=>{stop();P=blobs($('#shape').value,80);net=Net([2,...Array(V('nl')).fill(V('nh')),1],$('#act').value,4);ep=0;redraw()};
+ $('#tr').onclick=()=>{if(timer)return stop();timer=setInterval(()=>{const X=P.map(a=>[2*a[0]-1,2*a[1]-1]),Y=P.map(a=>a[2]);for(let k=0;k<6;k++){loss=net.step(X,Y,true);ep++}redraw();if(ep>=1500)stop()},60)};
+ $('#rs').onclick=init;$('#cv').onclick=e=>{Q=p.at(e);redraw()};bind(init);init()};
+
+function chol(A){const n=A.length,L=A.map(()=>Array(n).fill(0));for(let i=0;i<n;i++)for(let j=0;j<=i;j++){let s=A[i][j];for(let k=0;k<j;k++)s-=L[i][k]*L[j][k];L[i][j]=i===j?Math.sqrt(Math.max(s,1e-10)):s/L[j][j]}return L}
+const fsub=(L,b)=>{const x=[];for(let i=0;i<b.length;i++){let s=b[i];for(let k=0;k<i;k++)s-=L[i][k]*x[k];x[i]=s/L[i][i]}return x};
+const bsub=(L,b)=>{const n=b.length,x=Array(n);for(let i=n-1;i>=0;i--){let s=b[i];for(let k=i+1;k<n;k++)s-=L[k][i]*x[k];x[i]=s/L[i][i]}return x};
+M.gpr=()=>{let D=[[.1,.3],[.3,.9],[.55,.1],[.82,-.4]],show=false;
+ layout('Gaussian process regression','Starts with a distribution over possible smooth functions, then keeps those consistent with the data. Gives a prediction and its uncertainty.',
+ select('kern','Kernel',[['rbf','Squared exponential'],['m52','Matérn 5/2'],['per','Periodic']])+slider('ls','Length scale',.03,.6,.01,.15)+slider('sf','Signal std. dev.',.2,1.2,.05,.7)+slider('sn','Noise std. dev.',.01,.4,.01,.03)+btn('sm','Show sample functions')+btn('cl','Clear data'),
+ notes('The kernel says how strongly outputs at two inputs are related. Conditioning on data gives a mean and variance at every new input. Kernel settings are usually fitted by maximising marginal likelihood (you set them by hand here).','Small, expensive datasets where uncertainty matters, such as surrogates and adaptive sampling.','Cost grows with the cube of the number of points. Away from data it returns to the prior mean. The kernel is a real modelling assumption.','Rasmussen & Williams, <i>Gaussian Processes for Machine Learning</i> (2006), ch. 2 and 5'));
+ const p=Plot($('#cv'),{y0:-2.2,y1:2.2});
+ redraw=()=>{const l=V('ls'),s=V('sf'),sn=V('sn'),kt=$('#kern').value,k=(a,b)=>{const d=Math.abs(a-b);if(kt==='rbf')return s*s*Math.exp(-d*d/(2*l*l));if(kt==='m52'){const z=Math.sqrt(5)*d/l;return s*s*(1+z+z*z/3)*Math.exp(-z)}return s*s*Math.exp(-2*Math.sin(Math.PI*d/.4)**2/(l*l*16))};
+  const xs=[...Array(101)].map((_,i)=>i/100),n=D.length;const L=chol(D.map((a,i)=>D.map((b,j)=>k(a[0],b[0])+(i===j?sn*sn+1e-6:0)))),al=n?bsub(L,fsub(L,D.map(d=>d[1]))):[];
+  const Ks=xs.map(x=>D.map(d=>k(x,d[0]))),V_=Ks.map(r=>n?fsub(L,r):[]),mu=Ks.map(r=>r.reduce((t,v,i)=>t+v*al[i],0)),sd=V_.map(v=>Math.sqrt(Math.max(0,s*s-v.reduce((t,a)=>t+a*a,0))));
+  p.clear();const g=p.g;g.beginPath();xs.forEach((x,i)=>g.lineTo(p.X(x),p.Y(mu[i]+1.96*sd[i])));for(let i=100;i>=0;i--)g.lineTo(p.X(xs[i]),p.Y(mu[i]-1.96*sd[i]));g.fillStyle=css('a');g.globalAlpha=.18;g.fill();g.globalAlpha=1;
+  if(show){const C=xs.map((a,i)=>xs.map((b,j)=>k(a,b)-V_[i].reduce((t,v,q)=>t+v*V_[j][q],0)+(i===j?1e-6*1+1e-5:0))),Lc=chol(C),r=rng(2);['b','c','d'].forEach(c=>{const z=xs.map(()=>gauss(r));p.line(xs.map((x,i)=>[x,mu[i]+Lc[i].reduce((t,v,j)=>t+v*z[j],0)]),css(c),1.3)})}
+  p.line(xs.map((x,i)=>[x,mu[i]]),css('a'),3);D.forEach(d=>p.dot(d[0],d[1],css('ink'),6));$('#stat').textContent=`${n} observations. Shaded: 95% credible band of the underlying function (noise excluded).`};
+ $('#hint').textContent='Click to add observations. Watch the band pinch at data and widen in gaps.';
+ $('#cv').onclick=e=>{D.push(p.at(e));redraw()};$('#sm').onclick=()=>{show=!show;redraw()};$('#cl').onclick=()=>{D=[];redraw()};bind(redraw);redraw()};
+
+M.kmeans=()=>{const r=rng(11),P=[];[[.25,.3],[.7,.25],[.5,.75],[.82,.7]].forEach(c=>{for(let i=0;i<28;i++)P.push([c[0]+.08*gauss(r),c[1]+.08*gauss(r)])});let C,lab,phase,s=1;
+ layout('K-means clustering','Unsupervised: there are no labels. It groups points around k centres.',
+ slider('k','k',2,6,1,4)+btn('st','Step')+btn('rs','New starting centres'),
+ notes('Alternate two moves until nothing changes: assign each point to its nearest centre, then move each centre to the mean of its points.','Exploring data for groups, for example weather-day types or building archetypes.','You choose k. It favours round, similar-sized clusters, depends on the start and is sensitive to scaling.',ESL+', §14.3'));
+ const p=Plot($('#cv'));
+ const near=q=>C.reduce((b,c,i)=>Math.hypot(q[0]-c[0],q[1]-c[1])<Math.hypot(q[0]-C[b][0],q[1]-C[b][1])?i:b,0);
+ redraw=()=>{p.clear();const col=['a','b','c','d','e','mut'];P.forEach((q,i)=>p.dot(q[0],q[1],css(lab[i]<0?'mut':col[lab[i]]),4));C.forEach((c,i)=>{p.dot(c[0],c[1],css(col[i]),11);p.dot(c[0],c[1],css('ink'),11,true)});const sse=lab[0]<0?null:P.reduce((t,q,i)=>t+(q[0]-C[lab[i]][0])**2+(q[1]-C[lab[i]][1])**2,0);$('#stat').textContent=`Next: ${phase?'move the centres':'assign points'}.${sse===null?'':' Within-cluster sum of squares: '+sse.toFixed(3)}`};
+ const init=()=>{const g=rng(s++);C=[...Array(V('k'))].map(()=>[...P[Math.floor(g()*P.length)]]);lab=P.map(()=>-1);phase=0;redraw()};
+ $('#st').onclick=()=>{if(!phase)lab=P.map(near);else C=C.map((c,i)=>{const m=P.filter((_,j)=>lab[j]===i);return m.length?[0,1].map(d=>m.reduce((t,q)=>t+q[d],0)/m.length):c});phase^=1;redraw()};
+ $('#rs').onclick=init;bind(init);init()};
+
+M.pca=()=>{const r=rng(6),P=[...Array(90)].map(()=>{const u=.2*gauss(r),v=.055*gauss(r);return[.5+u*.85-v*.53,.5+u*.53+v*.85]});
+ const m=[0,1].map(d=>P.reduce((t,q)=>t+q[d],0)/P.length),c=(i,j)=>P.reduce((t,q)=>t+(q[i]-m[i])*(q[j]-m[j]),0)/P.length,sx=c(0,0),sy=c(1,1),sxy=c(0,1),best=Math.round(90/Math.PI*Math.atan2(2*sxy,sx-sy));
+ layout('Principal component analysis','Unsupervised dimension reduction: finds the directions along which the data varies most.',
+ slider('an','Axis angle (°)',-90,90,1,-40)+btn('pc','Snap to first component'),
+ notes('The first component is the direction with the largest projected variance, found from the eigenvectors of the covariance matrix. Each later one is perpendicular to the ones before.','Many correlated inputs (climate variables, sensor channels) that you want to compress or visualise.','Linear only, depends on scaling, and high variance is not the same as predictive value.',ESL+', §14.5'));
+ const p=Plot($('#cv'),{x0:-.1667,x1:1.1667});
+ redraw=()=>{const t=V('an')*Math.PI/180,u=[Math.cos(t),Math.sin(t)];p.clear();p.line([[m[0]-.6*u[0],m[1]-.6*u[1]],[m[0]+.6*u[0],m[1]+.6*u[1]]],css('a'),2);P.forEach(q=>{const s=(q[0]-m[0])*u[0]+(q[1]-m[1])*u[1],f=[m[0]+s*u[0],m[1]+s*u[1]];p.line([q,f],css('b'),1);p.dot(f[0],f[1],css('a'),3);p.dot(q[0],q[1],css('ink'),3.5)});const vv=sx*u[0]**2+sy*u[1]**2+2*sxy*u[0]*u[1];$('#stat').textContent=`Variance captured by this axis: ${(100*vv/(sx+sy)).toFixed(1)}%`};
+ $('#pc').onclick=()=>{$('#an').value=best;$('#ano').textContent=best;redraw()};bind(redraw);redraw()};
+
+/* Latin hypercube */
+const perm=(n,r)=>{const a=[...Array(n).keys()];for(let i=n-1;i>0;i--){const j=Math.floor(r()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a};
+function sample(kind,n,seed){const r=rng(seed);if(kind==='rand')return[...Array(n)].map(()=>[r(),r()]);const a=perm(n,r),b=kind==='diag'?a:perm(n,r);return a.map((v,i)=>[(v+r())/n,(b[i]+r())/n])}
+const truth=(u,v)=>.2+.5*u*u+.25*Math.sin(4*v)*(.4+u)+.15*v;
+M.lhs=()=>{let seed=3,net=null,S,steps=0,timerS;
+ $('#view').innerHTML=`<h2>Latin hypercube sampling (LHS) with a neural network</h2>
+ <p>LHS decides <b>which input combinations to simulate</b>. The network then learns from those results. Sampling happens before training and is not inside the network.</p>
+ <div class="flow"><div><b>1. Set ranges</b>Each uncertain input gets a range or distribution</div><div><b>2. LHS design</b>Cut each input into N equal-probability strata; use each once</div><div><b>3. Simulate</b>Run the slow physics model at those N points</div><div><b>4. Train</b>Network learns inputs → output</div><div><b>5. Test</b>Check on separate points it never saw</div><div><b>6. Use</b>Predict thousands of cases quickly, inside the sampled ranges</div></div>
+ <h3>Steps 2 to 5, live</h3>
+ <p class="mut">Toy example: x₁ = window-to-wall ratio (10–90%), x₂ = shading depth (0–1 m). The "simulator" is a made-up smooth function, not building physics.</p>
+ <div class="ctl">${select('kind','Sampling',[['lhs','Latin hypercube'],['rand','Simple random'],['diag','Bad but valid LHS (diagonal)']])}${slider('n','Samples N',5,40,1,10)}${btn('new','New draw')}${btn('tr','Train network')}</div>
+ <div class="grid"><div><h3>Sample design</h3><canvas id="cv" role="img" aria-label="Sample design grid"></canvas><p class="mut">Bars show how many samples fall in each stratum. LHS gives exactly one each.</p></div>
+ <div><h3>Network error over the input space</h3><canvas id="er" role="img" aria-label="Surrogate error map"></canvas><p class="mut">Darker orange means larger error. Dots are the training points.</p></div></div><p id="stat" class="stat"></p>
+ <h3>What to notice</h3><p>With random sampling some strata get several points and others none. LHS covers every input's range evenly, but only one input at a time: the diagonal design is a legal LHS and leaves most of the plane unexplored. In practice use a space-filling (maximin) or low-correlation LHS, or a Sobol sequence.</p>
+ <p>With correlated inputs, such as temperature and humidity, plain LHS can create unrealistic combinations. Sample a joint distribution or impose rank correlation (Iman & Conover, 1982).</p>
+ <p class="mut">Reference: McKay, Beckman & Conover, "A comparison of three methods for selecting values of input variables…", <i>Technometrics</i> 21(2), 1979.</p>`;
+ const p=Plot($('#cv'),{x0:0,x1:1.15,y0:0,y1:1.15,h:1}),e=Plot($('#er'),{h:1});
+ const X=a=>a.map(q=>[2*q[0]-1,2*q[1]-1]);
+ const rmse=()=>{let t=0;for(let i=0;i<20;i++)for(let j=0;j<20;j++){const u=(i+.5)/20,v=(j+.5)/20;t+=(net.fwd([2*u-1,2*v-1]).at(-1)[0]-truth(u,v))**2}return Math.sqrt(t/400)};
+ redraw=()=>{const n=S.length;p.clear();e.clear();for(let i=0;i<=n;i++){p.line([[i/n,0],[i/n,1]],css('line'),1);p.line([[0,i/n],[1,i/n]],css('line'),1)}
+  const hx=Array(n).fill(0),hy=Array(n).fill(0);S.forEach(q=>{hx[Math.min(n-1,q[0]*n|0)]++;hy[Math.min(n-1,q[1]*n|0)]++});const mx=Math.max(...hx,...hy);
+  for(let i=0;i<n;i++){const g=p.g;g.fillStyle=css(hx[i]===1?'c':'b');g.fillRect(p.X(i/n)+1,p.Y(1.01+.13*hx[i]/mx),p.X(1/n)-2,p.Y(1.01)-p.Y(1.01+.13*hx[i]/mx));g.fillStyle=css(hy[i]===1?'c':'b');g.fillRect(p.X(1.01),p.Y((i+1)/n)+1,p.X(.13*hy[i]/mx),p.Y(0)-p.Y(1/n)-2)}
+  S.forEach(q=>p.dot(q[0],q[1],css('a'),5));p.text('x₁ →',8,p.H-8,css('ink'));p.text('↑ x₂',8,p.Y(1)+16,css('ink'));
+  if(net){const g=e.g;for(let i=0;i<40;i++)for(let j=0;j<40;j++){const u=(i+.5)/40,v=(j+.5)/40;g.globalAlpha=Math.min(1,Math.abs(net.fwd([2*u-1,2*v-1]).at(-1)[0]-truth(u,v))/.15);g.fillStyle=css('b');g.fillRect(i*e.W/40,e.H-(j+1)*e.H/40,e.W/40+.5,e.H/40+.5)}g.globalAlpha=1}else e.text('Press "Train network"',20,30);
+  S.forEach(q=>e.dot(q[0],q[1],css('a'),4));
+  const empty=hx.filter(v=>!v).length+hy.filter(v=>!v).length;$('#stat').textContent=`Empty strata: ${empty} of ${2*n}.`+(net?` Test error (RMSE on a 400-point grid): ${rmse().toFixed(3)} after ${steps} steps.`:'')};
+ const reset=()=>{stop();net=null;steps=0;S=sample($('#kind').value,V('n'),seed);redraw()};
+ $('#tr').onclick=()=>{stop();net=Net([2,8,8,1],'tanh',4);steps=0;const Y=S.map(q=>truth(...q));timer=setInterval(()=>{for(let k=0;k<100;k++){net.step(X(S),Y,false,.01);steps++}redraw();if(steps>=1500)stop()},80)};
+ $('#new').onclick=()=>{seed++;reset()};bind(reset);reset()};
+
+M.pick=()=>{stop();redraw=()=>{};const rows=[['Model','Task','Data needed','Explainable','Uncertainty'],['Linear / logistic regression','Number / class','Small','High','Yes, under its assumptions'],['K-nearest neighbours','Both','Small to medium','Medium','Not natively'],['Decision tree','Both','Small to medium','High when shallow','Not natively'],['Random forest','Both','Medium','Low to medium','Rough, from tree spread'],['Gradient boosting','Both','Medium','Low to medium','With quantile loss'],['Support vector machine','Mostly class','Small to medium','Low','Not natively'],['Neural network','Both','Usually large','Low','Needs ensembles or similar'],['Gaussian process','Mostly number','Small','Medium','Yes, built in'],['K-means','Clustering','Any','Medium','No'],['PCA','Dimension reduction','Any','Medium','No']];
+ $('#view').innerHTML=`<h2>Which one should I try?</h2><p>Start with linear or logistic regression as a baseline, then try a tree ensemble. Use a Gaussian process when data is scarce and you need uncertainty. These are rules of thumb; compare candidates on held-out data.</p><div class="scroll"><table>${rows.map((r,i)=>'<tr>'+r.map(c=>i?`<td>${c}</td>`:`<th>${c}</th>`).join('')+'</tr>').join('')}</table></div>`};
+
+const groups=[['Supervised',[['linear','Linear regression'],['logistic','Logistic regression'],['knn','K-nearest neighbours'],['tree','Decision tree'],['forest','Random forest'],['boost','Gradient boosting'],['svm','Support vector machine'],['nn','Neural network'],['gpr','Gaussian process']]],['Unsupervised',[['kmeans','K-means'],['pca','PCA']]],['Sampling and choosing',[['lhs','Latin hypercube + neural net'],['pick','Compare all']]]];
+$('#nav').innerHTML=groups.map(g=>`<span>${g[0]}</span>`+g[1].map(t=>`<button type="button" data-k="${t[0]}">${t[1]}</button>`).join('')).join('');
+let cur;function go(k){stop();cur=k;document.querySelectorAll('#nav button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.k===k));M[k]()}
+$('#nav').onclick=e=>{const k=e.target.dataset.k;if(k){go(k);try{history.replaceState(null,'','#'+k)}catch(_){}}};
+const fromHash=()=>{const k=location.hash.slice(1);return Object.hasOwn(M,k)?k:'linear'};
+addEventListener('hashchange',()=>go(fromHash()));
+matchMedia('(prefers-color-scheme:dark)').addEventListener('change',()=>redraw());
+new MutationObserver(()=>redraw()).observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
+go(fromHash());
+</script></main></body></html>
